@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.env
+.vault/
+data/archive.db
+data/archive_fold.db
+results/*.json
+EVIDENCE.md
+probe.py
