@@ -34,3 +34,7 @@ if __name__ == "__main__":
     for q in ["الاسكندريه", "الإسكندرية", "الاقصر", "الأقصر"]:
         n = con.execute("select count(*) from fts where fts match ?", (q,)).fetchone()[0]
         print(f"  query {q!r} -> {n}")
+    # The folded arm needs its own index; build both so the two commands in the
+    # README work on a fresh clone without a second step.
+    fp = build(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "archive_fold.db"), fold=True)
+    print("folded index:", os.path.normpath(fp))

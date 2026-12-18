@@ -3,14 +3,22 @@ import json, os, pathlib, sys
 from openai import OpenAI
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from archive.tools import TOOLS, TOOL_SPECS, SYSTEM
+from archive import score, trace
 
 MODEL = "gemini-3.5-flash-lite"
 BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 DSN = os.environ.get("SENTRY_DSN", "")
+ENVIRONMENT = os.environ.get("ARCHIVE_ENV", "eval")
 
 def _client():
-    key = os.environ.get("GEMINI_API_KEY") or pathlib.Path(
-        os.environ.get("GEMINI_KEY_PATH", "~/.config/archive-agent/gemini.key")).expanduser().read_text().strip()
+    key = os.environ.get("GEMINI_API_KEY")
+    if not key:
+        path = pathlib.Path(os.environ.get("GEMINI_KEY_PATH", "~/.config/archive-agent/gemini.key")).expanduser()
+        if path.exists():
+            key = path.read_text().strip()
+    if not key:
+        raise SystemExit("No model key. Set GEMINI_API_KEY (or GEMINI_KEY_PATH) to run the agent. "
+                         "The data-layer demo needs no key: python3 demo.py")
     return OpenAI(api_key=key, base_url=BASE_URL, max_retries=0)
 
 class RateLimited(Exception):
@@ -47,15 +55,11 @@ def _chat(client, messages, tries=6):
                 wait = min(2 ** i, 20)
             _t.sleep(wait + random.uniform(0, 0.75))
 
-class _Null:
-    def __enter__(self): return None
-    def __exit__(self, *a): return False
-
-def init_sentry(enabled=True):
+def init_sentry(enabled=True, arm="buggy"):
     if not enabled or not DSN: return None
     import sentry_sdk
-    sentry_sdk.init(dsn=DSN, traces_sample_rate=1.0, environment="challenge",
-                    release="green-trace-trap@0.1.0",
+    sentry_sdk.init(dsn=DSN, traces_sample_rate=1.0, environment=ENVIRONMENT,
+                    release="archive-agent@%s" % arm,
                     data_collection={"gen_ai": {"inputs": True, "outputs": True}},
                     # The OpenAI integration reports every provider 429 as an error event even
                     # when our code handles it, which pages someone for a vendor quota limit.
@@ -65,11 +69,12 @@ def init_sentry(enabled=True):
     return sentry_sdk
 
 def _span(sd, op, name):
-    if not sd: return _Null()
+    if not sd: return trace._Null()
     return sd.start_span(name=name, attributes={"sentry.op": op})
 
-def run_question(question, lang, pair_id, run_idx, arm="buggy", enabled=True, max_turns=8, verbose=False):
-    sd = init_sentry(enabled)
+def run_question(question, lang, pair_id, run_idx, arm="buggy", enabled=True, max_turns=8,
+                 verbose=False, pair=None):
+    sd = init_sentry(enabled, arm)
     conv_id = f"{pair_id}-{lang}-r{run_idx}"
     if sd:
         import sentry_sdk.ai as sai
@@ -115,17 +120,12 @@ def run_question(question, lang, pair_id, run_idx, arm="buggy", enabled=True, ma
                 name = tc.function.name
                 try: args = json.loads(tc.function.arguments or "{}")
                 except Exception: args = {}
-                tctx = _span(sd, "gen_ai.execute_tool", name)
-                with tctx as ts:
-                    out = TOOLS[name](**args) if name in TOOLS else {"status": "unknown_tool"}
-                    if sd:
-                        ts.set_attribute("gen_ai.tool.name", name)
-                        ts.set_attribute("app.tool.args", json.dumps(args, ensure_ascii=False)[:400])
-                        ts.set_attribute("tool.result_count", out.get("count", 0) if isinstance(out, dict) else 0)
-                        ts.set_attribute("tool.status", str(out.get("status")) if isinstance(out, dict) else "?")
+                out = trace.call_tool(sd, name, TOOLS, args, arm=arm)
                 calls.append({"tool": name, "args": args,
                               "count": (out.get("count") if isinstance(out, dict) else None),
-                              "status": (out.get("status") if isinstance(out, dict) else None)})
+                              "status": (out.get("status") if isinstance(out, dict) else None),
+                              "records": [x.get("id") for x in (out.get("results") or [])] if isinstance(out, dict) else [],
+                              "verified": (out.get("record_id") if isinstance(out, dict) and out.get("verified") else None)})
                 messages.append({"role": "tool", "tool_call_id": tc.id,
                                  "content": json.dumps(out, ensure_ascii=False)})
                 if verbose:
@@ -133,6 +133,20 @@ def run_question(question, lang, pair_id, run_idx, arm="buggy", enabled=True, ma
         if sd:
             agent_span.set_attribute("app.tool_calls", len(calls))
             agent_span.set_attribute("app.input_tokens", in_tok); agent_span.set_attribute("app.output_tokens", out_tok)
+            # What the tools actually handed over, decided from the tool outputs alone.
+            seen = [i for c in calls for i in (c.get("records") or [])]
+            seen += [c.get("verified") for c in calls if c.get("verified")]
+            seen = [i for i in seen if i]
+            searches = [c for c in calls if c["tool"] == "search_archive"]
+            agent_span.set_attribute("eval.grounded", score.grounded(answer, seen))
+            agent_span.set_attribute("eval.records_seen", len(set(seen)))
+            agent_span.set_attribute("eval.empty_searches", sum(1 for c in searches if not c["count"]))
+            agent_span.set_attribute("eval.first_search_empty", bool(searches and not searches[0]["count"]))
+            agent_span.set_attribute("eval.answer_chars", len(answer))
+            if pair is not None and not rate_limited:
+                agent_span.set_attribute("eval.outcome", score.label(answer, pair, seen))
+            if not score.grounded(answer, seen):
+                trace.count_ungrounded(arm, lang)
     if sd: sd.flush(timeout=10)
     return {"pair": pair_id, "lang": lang, "run": run_idx, "arm": arm, "question": question,
             "rate_limited": rate_limited,
@@ -145,5 +159,6 @@ if __name__ == "__main__":
     ap.add_argument("--pair", default="adhoc"); ap.add_argument("--run", type=int, default=1)
     ap.add_argument("--no-sentry", action="store_true")
     a = ap.parse_args()
-    out = run_question(a.q, a.lang, a.pair, a.run, enabled=not a.no_sentry, verbose=True)
+    arm = "folded" if os.environ.get("ARCHIVE_FOLD") == "1" else "buggy"
+    out = run_question(a.q, a.lang, a.pair, a.run, arm=arm, enabled=not a.no_sentry, verbose=True)
     print(json.dumps(out, ensure_ascii=False, indent=1))

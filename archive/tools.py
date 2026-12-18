@@ -1,8 +1,11 @@
 import re, sqlite3, os, unicodedata
 import sys as _sys; _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fold import fold_ar
-DB_PATH = os.environ.get("ARCHIVE_DB") or os.path.join(os.path.dirname(__file__), "..", "data", "archive.db")
 FOLD = os.environ.get("ARCHIVE_FOLD") == "1"
+# ARCHIVE_FOLD=1 selects the folded index on its own, so one variable is enough to
+# run the fixed arm. ARCHIVE_DB still wins if you point it somewhere else.
+_DEFAULT_DB = "archive_fold.db" if FOLD else "archive.db"
+DB_PATH = os.environ.get("ARCHIVE_DB") or os.path.join(os.path.dirname(__file__), "..", "data", _DEFAULT_DB)
 _TATWEEL = "\u0640"
 _DIACRITICS = re.compile("[\u064B-\u0652\u0670\u0653-\u0655]")
 
